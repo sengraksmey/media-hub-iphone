@@ -32,7 +32,7 @@ ENV["TMPDIR"] = DISK_TMP
 ENV["TEMP"] = DISK_TMP
 ENV["TMP"] = DISK_TMP
 ENV["DENO_DIR"] = DENO_CACHE
-ENV["DENO_V8_FLAGS"] = "--max-old-space-size=96,--optimize-for-size" 
+ENV["DENO_V8_FLAGS"] = "--max-old-space-size=256" 
 
 JOBS = {}
 LOCK = threading.Lock()
@@ -266,17 +266,6 @@ def run_dl(job_id, raw, q, cookies_txt=""):
         return
     url = m.group(0).replace("/en/video/", "/video/")
 
-    if q == "360":
-        fmt = "b[ext=mp4][height<=360]/bv*[vcodec^=avc][height<=360]+ba[ext=m4a]/bv*[height<=360]+ba/b"
-    elif q == "480":
-        fmt = "b[ext=mp4][height<=480]/bv*[vcodec^=avc][height<=480]+ba[ext=m4a]/bv*[height<=480]+ba/b"
-    elif q == "1080":
-        fmt = "bv*[vcodec^=avc][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[ext=mp4]/b"
-    elif q == "mp3":
-        fmt = "ba[ext=m4a]/ba/b"
-    else:
-        fmt = "b[ext=mp4][height<=720]/bv*[vcodec^=avc][height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b"
-
     jdir = JOBS[job_id]["dir"]
     cpath = write_cookie_file(jdir, cookies_txt)
     out_tpl = os.path.join(jdir, "%(title).65B.%(ext)s")
@@ -290,40 +279,55 @@ def run_dl(job_id, raw, q, cookies_txt=""):
         "1",
         "--buffer-size",
         "16K",
-        "--max-filesize",
-        "450M",
-        "-f",
-        fmt,
         "--newline",
         "-o",
         out_tpl,
     ]
-    if q == "mp3":
-        base_cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "192K"])
-    else:
-        base_cmd.extend(["--merge-output-format", "mp4"])
+    ff_bin = find_bin("ffmpeg")
+    if os.path.isfile(ff_bin):
+        base_cmd.extend(["--ffmpeg-location", ff_bin])
 
-    if cpath:
-        base_cmd.extend(["--cookies", cpath])
+    if q == "mp3":
+        base_cmd.extend(["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "192K"])
+    else:
+        res_target = q if q in ("360", "480", "720", "1080") else "480"
+        base_cmd.extend([
+            "-f",
+            "bv*+ba/b",
+            "-S",
+            f"res:{res_target},vcodec:h264,acodec:m4a,ext:mp4:m4a",
+            "--merge-output-format",
+            "mp4",
+        ])
+
+    is_yt = ("youtube.com" in url or "youtu.be" in url)
 
     try:
-        ff_bin = find_bin("ffmpeg")
-        if os.path.isfile(ff_bin):
-            base_cmd.extend(["--ffmpeg-location", ff_bin])
+        attempts = []
+        if is_yt:
+            if cpath:
+                # 1) Default clients minus web_embedded with cookies + Deno
+                attempts.append(("កំពុងទាញយក...", base_cmd + ["--cookies", cpath, "--extractor-args", "youtube:player_client=default,-web_embedded", url]))
+                # 2) Logged-out modern clients WITH Deno (rescues expired/signed-out cookies & SABR blocks!)
+                attempts.append(("កំពុងសាកផ្លូវទី២ (មិនបាច់ Cookies)...", base_cmd + ["--extractor-args", "youtube:player_client=tv_samsung,ios_producer,visionos,mweb", url]))
+                # 3) Mobile web + TV with cookies (for age-restricted videos)
+                attempts.append(("កំពុងសាកផ្លូវទី៣ (mweb)...", base_cmd + ["--cookies", cpath, "--extractor-args", "youtube:player_client=mweb,tv_samsung", url]))
+            else:
+                attempts.append(("កំពុងទាញយក...", base_cmd + ["--extractor-args", "youtube:player_client=tv_samsung,ios_producer,visionos,mweb", url]))
+                attempts.append(("កំពុងសាកផ្លូវទី២...", base_cmd + [url]))
+        else:
+            cmd0 = base_cmd + (["--cookies", cpath] if cpath else []) + [url]
+            attempts.append(("កំពុងទាញយក...", cmd0))
 
-        rc, last_err = exec_ytdlp_attempt(job_id, base_cmd + [url])
-
-        if rc != 0 and ("youtube.com" in url or "youtu.be" in url):
-            with LOCK:
-                JOBS[job_id].update(status="កំពុងសាករបៀបសន្សំ RAM...", error="")
-            env_lite = ENV.copy()
-            env_lite["PATH"] = "/usr/bin:/bin:/opt/homebrew/bin"
-            retry_cmd = base_cmd + [
-                "--extractor-args",
-                "youtube:player_client=visionos,tv_embedded,ios_producer,mweb",
-                url,
-            ]
-            rc, last_err = exec_ytdlp_attempt(job_id, retry_cmd, custom_env=env_lite)
+        rc, last_err = 1, ""
+        for idx, (label, cmd_try) in enumerate(attempts):
+            if idx > 0:
+                with LOCK:
+                    JOBS[job_id].update(status=label, error="")
+            rc, last_err = exec_ytdlp_attempt(job_id, cmd_try)
+            # Check if output file was created
+            if rc == 0 and any(not f.startswith(".") and not f.endswith(".txt") and not f.endswith(".part") for f in os.listdir(jdir)):
+                break
 
         if cpath and os.path.isfile(cpath):
             try:
