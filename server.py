@@ -22,7 +22,7 @@ os.makedirs(TMP_ROOT, exist_ok=True)
 
 ENV = os.environ.copy()
 HOME = os.path.expanduser("~")
-ENV["PATH"] = f"/opt/homebrew/bin:{os.path.join(HOME, '.local/bin')}:/usr/local/bin:" + ENV.get("PATH", "")
+ENV["PATH"] = f"/usr/local/bin:/opt/homebrew/bin:{os.path.join(HOME, '.local/bin')}:" + ENV.get("PATH", "")
 
 JOBS = {}
 LOCK = threading.Lock()
@@ -32,8 +32,8 @@ def find_bin(name):
     for p in [
         os.path.join(HOME, name),
         shutil.which(name, path=ENV["PATH"]),
-        f"/opt/homebrew/bin/{name}",
         f"/usr/local/bin/{name}",
+        f"/opt/homebrew/bin/{name}",
     ]:
         if p and os.path.isfile(p) and os.access(p, os.X_OK):
             return p
@@ -104,53 +104,105 @@ def fmt_dur(sec):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def search_videos(platform, query):
+def write_cookie_file(folder, cookies_txt):
+    txt = (cookies_txt or os.environ.get("COOKIES_TXT") or "").strip()
+    if not txt:
+        return None
+    cpath = os.path.join(folder, "cookies.txt")
+    if "# Netscape HTTP Cookie File" not in txt:
+        txt = "# Netscape HTTP Cookie File\n" + txt
+    with open(cpath, "w", encoding="utf-8") as f:
+        f.write(txt + "\n")
+    try:
+        os.chmod(cpath, 0o600)
+    except Exception:
+        pass
+    return cpath
+
+
+def search_videos(platform, query, cookies_txt=""):
     query = query.strip()
     if not query:
         return []
     ytdlp = find_bin("yt-dlp")
     spec = f"bilisearch8:{query}" if platform == "bilibili" else f"ytsearch8:{query}"
-    cmd = [ytdlp, "--flat-playlist", "-J", "--no-warnings", spec]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, env=ENV, timeout=25)
-        if r.returncode != 0 and platform == "bilibili":
-            cmd = [ytdlp, "--flat-playlist", "-J", "--no-warnings", f"ytsearch8:site:bilibili.com {query}"]
+    with tempfile.TemporaryDirectory() as td:
+        cpath = write_cookie_file(td, cookies_txt)
+        cmd = [ytdlp, "--flat-playlist", "-J", "--no-warnings"]
+        if cpath:
+            cmd.extend(["--cookies", cpath])
+        cmd.append(spec)
+        try:
             r = subprocess.run(cmd, capture_output=True, text=True, env=ENV, timeout=25)
-        if r.returncode != 0 or not r.stdout.strip():
+            if r.returncode != 0 and platform == "bilibili":
+                cmd2 = [ytdlp, "--flat-playlist", "-J", "--no-warnings"]
+                if cpath:
+                    cmd2.extend(["--cookies", cpath])
+                cmd2.append(f"ytsearch8:site:bilibili.com {query}")
+                r = subprocess.run(cmd2, capture_output=True, text=True, env=ENV, timeout=25)
+            if r.returncode != 0 or not r.stdout.strip():
+                return []
+            data = json.loads(r.stdout)
+            out = []
+            for e in data.get("entries") or []:
+                if not e:
+                    continue
+                vid = e.get("id") or ""
+                url = e.get("url") or e.get("webpage_url") or ""
+                if url and not url.startswith("http"):
+                    if platform == "bilibili" and vid.startswith("BV"):
+                        url = f"https://www.bilibili.com/video/{vid}"
+                    else:
+                        url = f"https://www.youtube.com/watch?v={vid}"
+                thumb = e.get("thumbnail") or ""
+                if not thumb and e.get("thumbnails"):
+                    thumb = e["thumbnails"][-1].get("url", "")
+                if not thumb and vid and "youtube.com" in url:
+                    thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                if thumb.startswith("//"):
+                    thumb = "https:" + thumb
+                out.append({
+                    "id": vid,
+                    "title": e.get("title") or "Video",
+                    "url": url,
+                    "thumb": thumb,
+                    "duration": fmt_dur(e.get("duration")),
+                    "channel": e.get("uploader") or e.get("channel") or platform.title(),
+                })
+            return out
+        except Exception:
             return []
-        data = json.loads(r.stdout)
-        out = []
-        for e in data.get("entries") or []:
-            if not e:
-                continue
-            vid = e.get("id") or ""
-            url = e.get("url") or e.get("webpage_url") or ""
-            if url and not url.startswith("http"):
-                if platform == "bilibili" and vid.startswith("BV"):
-                    url = f"https://www.bilibili.com/video/{vid}"
-                else:
-                    url = f"https://www.youtube.com/watch?v={vid}"
-            thumb = e.get("thumbnail") or ""
-            if not thumb and e.get("thumbnails"):
-                thumb = e["thumbnails"][-1].get("url", "")
-            if not thumb and vid and "youtube.com" in url:
-                thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
-            if thumb.startswith("//"):
-                thumb = "https:" + thumb
-            out.append({
-                "id": vid,
-                "title": e.get("title") or "Video",
-                "url": url,
-                "thumb": thumb,
-                "duration": fmt_dur(e.get("duration")),
-                "channel": e.get("uploader") or e.get("channel") or platform.title(),
-            })
-        return out
-    except Exception:
-        return []
 
 
-def run_dl(job_id, raw, q):
+def exec_ytdlp_attempt(job_id, cmd):
+    last_err = ""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=ENV)
+    with LOCK:
+        JOBS[job_id]["proc"] = proc
+    for line in proc.stdout:
+        line = line.strip()
+        if "[Merger]" in line:
+            with LOCK:
+                JOBS[job_id].update(status="កំពុងបញ្ចូលរូប+សំឡេង...", pct=98, eta="")
+        elif "[download]" in line and "%" in line:
+            pm = re.search(r"([\d.]+)%", line)
+            sm = re.search(r"at\s+(\S+)", line)
+            em = re.search(r"ETA\s+(\S+)", line)
+            with LOCK:
+                if pm:
+                    JOBS[job_id]["pct"] = min(97.0, float(pm.group(1)))
+                if sm:
+                    JOBS[job_id]["speed"] = sm.group(1)
+                if em:
+                    JOBS[job_id]["eta"] = em.group(1)
+                JOBS[job_id]["status"] = "កំពុងទាញយក..."
+        elif line.startswith("ERROR:"):
+            last_err = line
+    rc = proc.wait()
+    return rc, last_err
+
+
+def run_dl(job_id, raw, q, cookies_txt=""):
     cleanup_old_jobs()
     m = re.search(r"https?://\S+", raw)
     if not m:
@@ -166,8 +218,10 @@ def run_dl(job_id, raw, q):
         fmt = "bv*[vcodec^=avc]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b"
 
     jdir = JOBS[job_id]["dir"]
+    cpath = write_cookie_file(jdir, cookies_txt)
     out_tpl = os.path.join(jdir, "%(title).75B.%(ext)s")
-    cmd = [
+
+    base_cmd = [
         find_bin("yt-dlp"),
         "--no-playlist",
         "-f",
@@ -177,46 +231,48 @@ def run_dl(job_id, raw, q):
         "--newline",
         "-o",
         out_tpl,
-        url,
     ]
+    if cpath:
+        base_cmd.extend(["--cookies", cpath])
+
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=ENV)
-        with LOCK:
-            JOBS[job_id]["proc"] = proc
-        for line in proc.stdout:
-            line = line.strip()
-            if "[Merger]" in line:
-                with LOCK:
-                    JOBS[job_id].update(status="កំពុងបញ្ចូលរូប+សំឡេង...", pct=98, eta="")
-            elif "[download]" in line and "%" in line:
-                pm = re.search(r"([\d.]+)%", line)
-                sm = re.search(r"at\s+(\S+)", line)
-                em = re.search(r"ETA\s+(\S+)", line)
-                with LOCK:
-                    if pm:
-                        JOBS[job_id]["pct"] = min(97.0, float(pm.group(1)))
-                    if sm:
-                        JOBS[job_id]["speed"] = sm.group(1)
-                    if em:
-                        JOBS[job_id]["eta"] = em.group(1)
-                    JOBS[job_id]["status"] = "កំពុងទាញយក..."
-            elif line.startswith("ERROR:"):
-                with LOCK:
-                    JOBS[job_id]["error"] = line
-        rc = proc.wait()
+        rc, last_err = exec_ytdlp_attempt(job_id, base_cmd + [url])
+
+        # Fallback player clients for YouTube if first attempt hit bot check without cookies
+        if rc != 0 and ("youtube.com" in url or "youtu.be" in url) and not cpath:
+            with LOCK:
+                JOBS[job_id].update(status="កំពុងសាករបៀបទី២...", error="")
+            retry_cmd = base_cmd + [
+                "--extractor-args",
+                "youtube:player_client=tv_embedded,ios_producer,mweb",
+                url,
+            ]
+            rc, last_err = exec_ytdlp_attempt(job_id, retry_cmd)
+
+        if cpath and os.path.isfile(cpath):
+            try:
+                os.remove(cpath)
+            except Exception:
+                pass
+
         found_file = ""
         if os.path.isdir(jdir):
             mp4s = [f for f in os.listdir(jdir) if f.lower().endswith(".mp4")]
             if mp4s:
                 found_file = mp4s[0]
+
         with LOCK:
             JOBS[job_id]["proc"] = None
             JOBS[job_id]["running"] = False
             JOBS[job_id]["ts"] = time.time()
             if rc == 0 and found_file:
-                JOBS[job_id].update(pct=100, speed="", eta="", file=found_file, status="កំពុងរក្សាទុកចូលទូរស័ព្ទ...")
-            elif not JOBS[job_id]["error"]:
-                JOBS[job_id]["status"] = "បានបញ្ឈប់ ឬមានបញ្ហា"
+                JOBS[job_id].update(pct=100, speed="", eta="", file=found_file, error="", status="កំពុងរក្សាទុកចូលទូរស័ព្ទ...")
+            else:
+                if "Sign in to confirm" in last_err:
+                    friendly = "YouTube ទាមទារ Cookies លើ Cloud IP នេះ។ សូមចុចប៊ូតុង «🔑 Cookies» នៅជ្រុងលើស្តាំដើម្បីដាក់ Cookies ម្តង គឺដោន YouTube & Bilibili បានរហូត!"
+                    JOBS[job_id].update(status="ត្រូវការ Cookies សម្រាប់ YouTube", error=friendly)
+                else:
+                    JOBS[job_id].update(status="មានបញ្ហា", error=last_err or "មិនអាចទាញយកលីងនេះបានទេ")
     except Exception as e:
         with LOCK:
             JOBS[job_id].update(running=False, proc=None, status="មានបញ្ហា", error=str(e))
@@ -232,13 +288,13 @@ MANIFEST = json.dumps({
     "icons": [{"src": "/icon.png", "sizes": "256x256", "type": "image/png"}],
 })
 
-SW_JS = """const CACHE = 'mediahub-shell-v2';
+SW_JS = """const CACHE = 'mediahub-shell-v3';
 const ASSETS = ['/', '/manifest.json', '/icon.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
-  e.waitUntil(self.clients.claim());
+  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
 self.addEventListener('fetch', e => {
   const u = new URL(e.request.url);
@@ -271,18 +327,19 @@ HTML = """<!doctype html>
 *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Khmer Sangam MN",sans-serif;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:radial-gradient(circle at top right,#261c2e,#111319 60%);color:#f2f4f8;min-height:100vh;padding:max(14px,env(safe-area-inset-top)) 14px calc(86px + env(safe-area-inset-bottom))}
 .wrap{max-width:520px;margin:0 auto}
-.hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0 12px}
-.hdr-l{display:flex;align-items:center;gap:10px}
-.logo{width:38px;height:38px;border-radius:11px;object-fit:cover;box-shadow:0 6px 16px rgba(251,114,153,.35)}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:4px 0 12px}
+.hdr-l{display:flex;align-items:center;gap:10px;min-width:0}
+.logo{width:38px;height:38px;border-radius:11px;object-fit:cover;box-shadow:0 6px 16px rgba(251,114,153,.35);flex-shrink:0}
 h1{margin:0;font-size:17.5px}.sub{font-size:11px;color:#9aa3b5;margin-top:1px}
-.badge{font-size:10.5px;padding:4px 9px;border-radius:99px;background:rgba(35,173,229,.14);color:#6ad2ff;border:1px solid rgba(35,173,229,.3)}
+.hdr-r{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.badge{font-size:10.5px;padding:5px 9px;border-radius:99px;background:rgba(35,173,229,.14);color:#6ad2ff;border:1px solid rgba(35,173,229,.3);cursor:pointer;white-space:nowrap}
 .card{background:rgba(28,31,42,.92);border:1px solid rgba(255,255,255,.09);border-radius:20px;padding:15px;box-shadow:0 20px 50px rgba(0,0,0,.45)}
 .pills{display:flex;gap:6px;overflow-x:auto;padding-bottom:4px;margin-bottom:11px}
 .pill{border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);color:#cfd6e4;padding:6px 13px;border-radius:99px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 .pill.active{background:linear-gradient(90deg,#fb7299,#23ade5);color:#fff;border-color:transparent}
 .row{display:flex;gap:7px;margin-bottom:10px}
-input[type=text]{flex:1;min-width:0;padding:10px 12px;border-radius:11px;border:1px solid rgba(255,255,255,.14);background:#151821;color:#fff;font-size:13.5px;outline:none}
-input[type=text]:focus{border-color:#23ade5}
+input[type=text],textarea{flex:1;min-width:0;width:100%;padding:10px 12px;border-radius:11px;border:1px solid rgba(255,255,255,.14);background:#151821;color:#fff;font-size:13.5px;outline:none}
+input[type=text]:focus,textarea:focus{border-color:#23ade5}
 select{flex:1;width:100%;padding:9px 10px;border-radius:11px;border:1px solid rgba(255,255,255,.14);background:#151821;color:#fff;font-size:13px}
 button,.btn-a{border:none;border-radius:10px;padding:9px 12px;font-weight:600;cursor:pointer;font-size:12.5px;text-decoration:none;text-align:center}
 .btn-ghost{background:rgba(255,255,255,.09);color:#e7ecf5}
@@ -301,6 +358,7 @@ button,.btn-a{border:none;border-radius:10px;padding:9px 12px;font-weight:600;cu
 .bar-bg{height:7px;background:#0e1017;border-radius:99px;overflow:hidden;margin:7px 0}
 .bar{height:100%;width:0%;background:linear-gradient(90deg,#fb7299,#23ade5);transition:width .25s}
 .meta{display:flex;justify-content:space-between;font-size:11.5px;color:#aeb7c8}
+.err{color:#ff8ea0;font-size:12px;margin-top:6px;line-height:1.45}
 .item{display:flex;align-items:center;gap:8px;background:rgba(0,0,0,.24);border:1px solid rgba(255,255,255,.07);border-radius:10px;padding:6px 8px;margin-bottom:6px}
 .iico{font-size:15px;flex-shrink:0}
 .iinfo{flex:1;min-width:0;cursor:pointer}
@@ -320,7 +378,9 @@ input[type=range]{width:100%;accent-color:#23ade5}
 .presets{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 12px}
 .presets button{background:rgba(255,255,255,.09);color:#e7ecf5;font-size:11.5px;padding:6px 10px;border-radius:99px}
 .export-box{margin-top:11px;background:rgba(35,173,229,.12);border:1px solid rgba(35,173,229,.35);border-radius:12px;padding:10px;display:none}
-.toast{position:fixed;top:max(14px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:rgba(20,24,34,.96);border:1px solid rgba(35,173,229,.45);color:#fff;padding:8px 14px;border-radius:99px;font-size:12px;z-index:50;display:none;box-shadow:0 8px 24px rgba(0,0,0,.5);white-space:nowrap}
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.7);backdrop-filter:blur(6px);z-index:60;display:none;align-items:center;justify-content:center;padding:16px}
+.modal{width:100%;max-width:460px;background:#1c1f2a;border:1px solid rgba(255,255,255,.14);border-radius:18px;padding:16px}
+.toast{position:fixed;top:max(14px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:rgba(20,24,34,.96);border:1px solid rgba(35,173,229,.45);color:#fff;padding:8px 14px;border-radius:99px;font-size:12px;z-index:70;display:none;box-shadow:0 8px 24px rgba(0,0,0,.5);white-space:nowrap}
 .page{display:none}.page.active{display:block}
 .nav{position:fixed;bottom:0;left:0;right:0;background:rgba(20,23,32,.96);backdrop-filter:blur(14px);border-top:1px solid rgba(255,255,255,.1);display:flex;justify-content:space-around;padding:7px 6px max(10px,env(safe-area-inset-bottom));z-index:20}
 .nav button{background:none;color:#8e98ad;font-size:11px;padding:4px 10px;display:flex;flex-direction:column;align-items:center;gap:2px;border-radius:10px;position:relative}
@@ -331,13 +391,35 @@ input[type=range]{width:100%;accent-color:#23ade5}
 </head>
 <body>
 <div id="toast" class="toast"></div>
+
+<div id="ckModal" class="modal-bg">
+  <div class="modal">
+    <div class="iname" style="font-size:15px;margin-bottom:6px">🔑 ដាក់ Cookies សម្រាប់ YouTube & Bilibili HD</div>
+    <div class="sub" style="line-height:1.5;margin-bottom:10px">
+      ដោយសារ Cloud Server ហ្វ្រី ប្រើ IP រួម ទើប YouTube ទាមទារ Cookies ដើម្បីបញ្ជាក់ថាមិនមែន Bot៖<br>
+      ១. លើកុំព្យូទ័រ បើក Chrome <b>Incognito (ផ្ទាំងខ្មៅ)</b> Login គណនី YouTube សាគួរមួយ និង Bilibili។<br>
+      ២. ដាក់ Extension <b>Get cookies.txt LOCALLY</b> ចូល <code>youtube.com/robots.txt</code> ចុច Export Copy អត្ថបទទាំងអស់ រួច<b>បិទផ្ទាំងខ្មៅភ្លាម</b> (កុំចុច Logout)។<br>
+      ៣. Paste អត្ថបទ Cookies ចូលប្រអប់ខាងក្រោម (រក្សាទុកសម្ងាត់តែក្នុង iPhone របស់បងប៉ុណ្ណោះ)៖
+    </div>
+    <textarea id="ckText" rows="6" placeholder="# Netscape HTTP Cookie File..."></textarea>
+    <div class="row" style="margin-top:10px;margin-bottom:0">
+      <button class="b-del" onclick="clearCookies()">លុប</button>
+      <button class="btn-ghost" style="flex:1" onclick="closeCk()">បិទ</button>
+      <button class="btn-main" style="flex:1" onclick="saveCookies()">រក្សាទុក</button>
+    </div>
+  </div>
+</div>
+
 <div class="wrap">
   <div class="hdr">
     <div class="hdr-l">
       <img class="logo" src="/icon.png" alt="logo">
-      <div><h1>Media Hub</h1><div class="sub">រក្សាទុកផ្ទាល់ក្នុង iPhone • ប្រើបានទោះអត់អ៊ីនធឺណិត</div></div>
+      <div><h1>Media Hub</h1><div class="sub">រក្សាទុកផ្ទាល់ក្នុង iPhone</div></div>
     </div>
-    <span id="srvBadge" class="badge">Offline Ready</span>
+    <div class="hdr-r">
+      <button id="ckBtn" class="badge" onclick="openCk()">🔑 Cookies</button>
+      <span id="srvBadge" class="badge">Offline Ready</span>
+    </div>
   </div>
 
   <!-- TAB 1: BROWSE -->
@@ -370,12 +452,13 @@ input[type=range]{width:100%;accent-color:#23ade5}
     <button class="fab" title="Paste & Download" onclick="pasteAndDl()">⬇</button>
   </div>
 
-  <!-- TAB 2: VIDEOS (SEPARATE DOWNLOADS) -->
+  <!-- TAB 2: VIDEOS -->
   <div id="p-vid" class="page card">
     <div id="dlProg" class="prog">
       <div class="meta"><span id="st">កំពុងទាញយក...</span><span id="pc">0%</span></div>
       <div class="bar-bg"><div id="bar" class="bar"></div></div>
       <div class="meta"><span id="sp">—</span><span id="et">—</span></div>
+      <div id="dlErr" class="err"></div>
     </div>
     <div class="row" style="margin-bottom:8px">
       <input id="upVid" type="file" accept="video/*" style="display:none" onchange="importLocalFile(this,'video')">
@@ -471,6 +554,27 @@ if('serviceWorker' in navigator){ navigator.serviceWorker.register('/sw.js').cat
 let curPlat='youtube', activeJob=null, activeUrlObj=null;
 let audioCtx=null, bassF=null, midF=null, trebleF=null, gainN=null, srcAttached=false;
 
+function updateCkBadge(){
+  const has=!!(localStorage.getItem('mh_cookies')||'').trim();
+  const b=document.getElementById('ckBtn');
+  b.textContent=has?'🔑 Cookies ✓':'🔑 Cookies';
+  b.style.color=has?'#6dffb3':'#ffd36d';
+}
+function openCk(){
+  document.getElementById('ckText').value=localStorage.getItem('mh_cookies')||'';
+  document.getElementById('ckModal').style.display='flex';
+}
+function closeCk(){ document.getElementById('ckModal').style.display='none'; }
+function saveCookies(){
+  localStorage.setItem('mh_cookies',document.getElementById('ckText').value.trim());
+  updateCkBadge(); closeCk(); showToast('បានរក្សាទុក Cookies ក្នុង iPhone!');
+}
+function clearCookies(){
+  localStorage.removeItem('mh_cookies'); document.getElementById('ckText').value='';
+  updateCkBadge(); closeCk(); showToast('បានលុប Cookies');
+}
+updateCkBadge();
+
 function showToast(msg){
   const t=document.getElementById('toast');
   t.textContent=msg; t.style.display='block';
@@ -525,7 +629,6 @@ async function dbDel(id){
   });
 }
 
-/* ---- Ping Cloud Server ---- */
 async function pingServer(){
   const b=document.getElementById('srvBadge');
   try{
@@ -535,7 +638,6 @@ async function pingServer(){
 }
 pingServer();
 
-/* ---- Tabs & Browse ---- */
 function goTab(id,btn){
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
   document.querySelectorAll('.nav button').forEach(b=>b.classList.remove('active'));
@@ -572,7 +674,7 @@ async function doSearch(q){
   const box=document.getElementById('feedBox');
   box.innerHTML='<div class="sub" style="text-align:center;padding:18px">កំពុងស្វែងរកវីដេអូ...</div>';
   try{
-    const r=await fetch(`/search?p=${encodeURIComponent(curPlat)}&q=${encodeURIComponent(q)}`);
+    const r=await fetch('/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({p:curPlat,q,cookies:localStorage.getItem('mh_cookies')||''})});
     const d=await r.json();
     if(!d.items||!d.items.length){
       box.innerHTML='<div class="sub" style="text-align:center;padding:18px">រកមិនឃើញទេ សូមសាកពាក្យផ្សេង ឬ Paste លីងផ្ទាល់</div>';
@@ -631,8 +733,9 @@ async function startDownload(url){
   showToast('ចាប់ផ្តើមទាញយក... មើលក្នុងផ្ទាំង «កន្លែងដោនរួច»');
   document.getElementById('dlDot').style.display='block';
   document.getElementById('dlProg').style.display='block';
+  document.getElementById('dlErr').textContent='';
   try{
-    const r=await fetch('/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,q:document.getElementById('qSel').value})});
+    const r=await fetch('/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,q:document.getElementById('qSel').value,cookies:localStorage.getItem('mh_cookies')||''})});
     const d=await r.json();
     if(d.job){ activeJob=d.job; pollJob(); }
   }catch{
@@ -650,6 +753,7 @@ async function pollJob(){
     document.getElementById('bar').style.width=(d.pct||0)+'%';
     document.getElementById('sp').textContent=d.speed||'—';
     document.getElementById('et').textContent=d.eta?('នៅសល់ '+d.eta):'—';
+    document.getElementById('dlErr').textContent=d.error||'';
     if(d.running){ setTimeout(pollJob,700); return; }
     if(d.file){
       document.getElementById('st').textContent='កំពុងរក្សាទុកចូល iPhone...';
@@ -671,14 +775,12 @@ async function pollJob(){
       showToast('ដោនរួចរាល់! រក្សាទុកក្នុងផ្ទាំង «កន្លែងដោនរួច»');
       renderLibrary();
     } else {
-      document.getElementById('st').textContent=d.error||d.status||'បរាជ័យ';
       document.getElementById('dlDot').style.display='none';
       activeJob=null;
     }
   }catch{ setTimeout(pollJob,1500); }
 }
 
-/* ---- Local Import, Play, Convert MP3, Share, Delete ---- */
 async function importLocalFile(inp,kind,toMix=false){
   const f=inp.files[0]; if(!f) return;
   const id=(kind==='video'?'v_':'a_')+Date.now();
@@ -713,6 +815,7 @@ function audioBufferToWav(buffer){
   wStr(0,'RIFF'); dv.setUint32(4,36+dataSize,true); wStr(8,'WAVE'); wStr(12,'fmt ');
   dv.setUint32(16,16,true); dv.setUint16(20,1,true); dv.setUint16(22,numCh,true);
   dv.setUint32(24,sr,true); dv.setUint32(28,sr*blockAlign,true);
+  dv.set16?0:0;
   dv.setUint16(32,blockAlign,true); dv.setUint16(34,16,true); wStr(36,'data'); dv.setUint32(40,dataSize,true);
   const chans=[]; for(let c=0;c<numCh;c++) chans.push(buffer.getChannelData(c));
   let off=44;
@@ -820,7 +923,6 @@ function drawCompact(elId,items,isVid){
   }
 }
 
-/* ---- Audio Mixer + Online/Offline Export ---- */
 function initMixAudio(){
   if(srcAttached) return;
   const el=document.getElementById('mplayer');
@@ -1079,7 +1181,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-        if path == "/start":
+        if path == "/search":
+            plat = body.get("p", "youtube")
+            q = body.get("q", "")
+            ck = body.get("cookies", "")
+            self._json({"items": search_videos(plat, q, ck)})
+        elif path == "/start":
             jid = uuid.uuid4().hex[:10]
             jdir = os.path.join(TMP_ROOT, jid)
             os.makedirs(jdir, exist_ok=True)
@@ -1096,7 +1203,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "proc": None,
                     "ts": time.time(),
                 }
-            threading.Thread(target=run_dl, args=(jid, body.get("url", ""), body.get("q", "720")), daemon=True).start()
+            threading.Thread(
+                target=run_dl,
+                args=(jid, body.get("url", ""), body.get("q", "720"), body.get("cookies", "")),
+                daemon=True,
+            ).start()
             self._json({"ok": True, "job": jid})
         elif path == "/cleanup_job":
             jid = body.get("job", "")
@@ -1111,5 +1222,5 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     ensure_icon()
-    print(f"Media Hub listening on 0.0.0.0:{PORT}", flush=True)
+    print(f"Media Hub v2 listening on 0.0.0.0:{PORT}", flush=True)
     ThreadedHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
