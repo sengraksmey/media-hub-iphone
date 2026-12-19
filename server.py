@@ -17,12 +17,22 @@ import zlib
 PORT = int(os.environ.get("PORT", "8085"))
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ICON_PATH = os.path.join(APP_DIR, "icon.png")
-TMP_ROOT = os.path.join(tempfile.gettempdir(), "mediahub_jobs")
-os.makedirs(TMP_ROOT, exist_ok=True)
+MEDIA_DIR = os.path.join(APP_DIR, "media_cache")
+os.makedirs(MEDIA_DIR, exist_ok=True)
+
+DISK_TMP = os.path.join(MEDIA_DIR, ".tmp")
+DENO_CACHE = os.path.join(MEDIA_DIR, ".deno")
+os.makedirs(DISK_TMP, exist_ok=True)
+os.makedirs(DENO_CACHE, exist_ok=True)
 
 ENV = os.environ.copy()
 HOME = os.path.expanduser("~")
 ENV["PATH"] = f"/usr/local/bin:/opt/homebrew/bin:{os.path.join(HOME, '.local/bin')}:" + ENV.get("PATH", "")
+ENV["TMPDIR"] = DISK_TMP
+ENV["TEMP"] = DISK_TMP
+ENV["TMP"] = DISK_TMP
+ENV["DENO_DIR"] = DENO_CACHE
+ENV["DENO_V8_FLAGS"] = "--max-old-space-size=96,--optimize-for-size" 
 
 JOBS = {}
 LOCK = threading.Lock()
@@ -85,14 +95,59 @@ def ensure_icon():
         f.write(png)
 
 
-def cleanup_old_jobs():
+def safe_media_path(raw_name):
+    name = os.path.basename(urllib.parse.unquote(raw_name))
+    if not name or name.startswith(".") or name.startswith("_job_"):
+        return None, None
+    real_base = os.path.realpath(MEDIA_DIR)
+    real_file = os.path.realpath(os.path.join(MEDIA_DIR, name))
+    if os.path.commonpath([real_base, real_file]) != real_base:
+        return None, None
+    return name, real_file
+
+
+def list_server_media(exts):
+    if isinstance(exts, str):
+        exts = (exts,)
+    items = []
+    for name in os.listdir(MEDIA_DIR):
+        if name.startswith(".") or name.startswith("_job_"):
+            continue
+        if name.lower().endswith(exts):
+            full = os.path.join(MEDIA_DIR, name)
+            if os.path.isfile(full):
+                st = os.stat(full)
+                items.append({
+                    "name": name,
+                    "size": round(st.st_size / (1024 * 1024), 1),
+                    "bytes": st.st_size,
+                    "mtime": st.st_mtime,
+                })
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return items
+
+
+def cleanup_disk():
     now = time.time()
-    with LOCK:
-        expired = [jid for jid, j in JOBS.items() if not j["running"] and now - j["ts"] > 1800]
-        for jid in expired:
-            j = JOBS.pop(jid, None)
-            if j and os.path.isdir(j["dir"]):
-                shutil.rmtree(j["dir"], ignore_errors=True)
+    for name in os.listdir(MEDIA_DIR):
+        full = os.path.join(MEDIA_DIR, name)
+        if name.startswith("_job_") and os.path.isdir(full):
+            try:
+                if now - os.path.getmtime(full) > 1800:
+                    shutil.rmtree(full, ignore_errors=True)
+            except Exception:
+                pass
+    files = list_server_media((".mp4", ".mp3", ".m4a", ".wav"))
+    total = sum(f["bytes"] for f in files)
+    while total > 1200 * 1024 * 1024 and len(files) > 1:
+        oldest = files.pop()
+        _, p = safe_media_path(oldest["name"])
+        if p and os.path.isfile(p):
+            try:
+                os.remove(p)
+                total -= oldest["bytes"]
+            except Exception:
+                break
 
 
 def fmt_dur(sec):
@@ -128,14 +183,14 @@ def search_videos(platform, query, cookies_txt=""):
     spec = f"bilisearch8:{query}" if platform == "bilibili" else f"ytsearch8:{query}"
     with tempfile.TemporaryDirectory() as td:
         cpath = write_cookie_file(td, cookies_txt)
-        cmd = [ytdlp, "--flat-playlist", "-J", "--no-warnings"]
+        cmd = [ytdlp, "--no-cache-dir", "--flat-playlist", "-J", "--no-warnings"]
         if cpath:
             cmd.extend(["--cookies", cpath])
         cmd.append(spec)
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, env=ENV, timeout=25)
             if r.returncode != 0 and platform == "bilibili":
-                cmd2 = [ytdlp, "--flat-playlist", "-J", "--no-warnings"]
+                cmd2 = [ytdlp, "--no-cache-dir", "--flat-playlist", "-J", "--no-warnings"]
                 if cpath:
                     cmd2.extend(["--cookies", cpath])
                 cmd2.append(f"ytsearch8:site:bilibili.com {query}")
@@ -174,16 +229,16 @@ def search_videos(platform, query, cookies_txt=""):
             return []
 
 
-def exec_ytdlp_attempt(job_id, cmd):
+def exec_ytdlp_attempt(job_id, cmd, custom_env=None):
     last_err = ""
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=ENV)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=custom_env or ENV)
     with LOCK:
         JOBS[job_id]["proc"] = proc
     for line in proc.stdout:
         line = line.strip()
-        if "[Merger]" in line:
+        if "[Merger]" in line or "[ExtractAudio]" in line:
             with LOCK:
-                JOBS[job_id].update(status="កំពុងបញ្ចូលរូប+សំឡេង...", pct=98, eta="")
+                JOBS[job_id].update(status="កំពុងរៀបចំហ្វាល...", pct=98, eta="")
         elif "[download]" in line and "%" in line:
             pm = re.search(r"([\d.]+)%", line)
             sm = re.search(r"at\s+(\S+)", line)
@@ -203,51 +258,72 @@ def exec_ytdlp_attempt(job_id, cmd):
 
 
 def run_dl(job_id, raw, q, cookies_txt=""):
-    cleanup_old_jobs()
+    cleanup_disk()
     m = re.search(r"https?://\S+", raw)
     if not m:
         with LOCK:
             JOBS[job_id].update(running=False, status="លីងមិនត្រឹមត្រូវ", error="រកមិនឃើញលីង https:// ទេ")
         return
     url = m.group(0).replace("/en/video/", "/video/")
-    if q == "1080":
+
+    if q == "360":
+        fmt = "b[ext=mp4][height<=360]/bv*[vcodec^=avc][height<=360]+ba[ext=m4a]/bv*[height<=360]+ba/b"
+    elif q == "480":
+        fmt = "b[ext=mp4][height<=480]/bv*[vcodec^=avc][height<=480]+ba[ext=m4a]/bv*[height<=480]+ba/b"
+    elif q == "1080":
         fmt = "bv*[vcodec^=avc][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[ext=mp4]/b"
-    elif q == "720":
-        fmt = "bv*[vcodec^=avc][height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b[ext=mp4]/b"
+    elif q == "mp3":
+        fmt = "ba[ext=m4a]/ba/b"
     else:
-        fmt = "bv*[vcodec^=avc]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b"
+        fmt = "b[ext=mp4][height<=720]/bv*[vcodec^=avc][height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b"
 
     jdir = JOBS[job_id]["dir"]
     cpath = write_cookie_file(jdir, cookies_txt)
-    out_tpl = os.path.join(jdir, "%(title).75B.%(ext)s")
+    out_tpl = os.path.join(jdir, "%(title).65B.%(ext)s")
 
     base_cmd = [
         find_bin("yt-dlp"),
         "--no-playlist",
+        "--no-cache-dir",
+        "--windows-filenames",
+        "--concurrent-fragments",
+        "1",
+        "--buffer-size",
+        "16K",
+        "--max-filesize",
+        "450M",
         "-f",
         fmt,
-        "--merge-output-format",
-        "mp4",
         "--newline",
         "-o",
         out_tpl,
     ]
+    if q == "mp3":
+        base_cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "192K"])
+    else:
+        base_cmd.extend(["--merge-output-format", "mp4"])
+
     if cpath:
         base_cmd.extend(["--cookies", cpath])
 
     try:
+        ff_bin = find_bin("ffmpeg")
+        if os.path.isfile(ff_bin):
+            base_cmd.extend(["--ffmpeg-location", ff_bin])
+
         rc, last_err = exec_ytdlp_attempt(job_id, base_cmd + [url])
 
-        # Fallback player clients for YouTube if first attempt hit bot check without cookies
-        if rc != 0 and ("youtube.com" in url or "youtu.be" in url) and not cpath:
+        if rc != 0 and ("youtube.com" in url or "youtu.be" in url):
             with LOCK:
-                JOBS[job_id].update(status="កំពុងសាករបៀបទី២...", error="")
+                JOBS[job_id].update(status="កំពុងសាករបៀបសន្សំ RAM...", error="")
+            env_lite = ENV.copy()
+            env_lite["PATH"] = "/usr/bin:/bin:/opt/homebrew/bin"
             retry_cmd = base_cmd + [
                 "--extractor-args",
-                "youtube:player_client=tv_embedded,ios_producer,mweb",
+                "youtube:player_client=visionos,tv_embedded,ios_producer,mweb",
                 url,
             ]
-            rc, last_err = exec_ytdlp_attempt(job_id, retry_cmd)
+            rc, last_err = exec_ytdlp_attempt(job_id, retry_cmd, custom_env=env_lite)
 
         if cpath and os.path.isfile(cpath):
             try:
@@ -255,25 +331,52 @@ def run_dl(job_id, raw, q, cookies_txt=""):
             except Exception:
                 pass
 
+        target_exts = (".mp3",) if q == "mp3" else (".mp4", ".mkv", ".webm")
         found_file = ""
+        final_bytes = 0
         if os.path.isdir(jdir):
-            mp4s = [f for f in os.listdir(jdir) if f.lower().endswith(".mp4")]
-            if mp4s:
-                found_file = mp4s[0]
+            cands = [f for f in os.listdir(jdir) if f.lower().endswith(target_exts) and not f.startswith(".")]
+            if cands:
+                raw_fn = cands[0]
+                src_p = os.path.join(jdir, raw_fn)
+                # Ensure .mp4 extension if video
+                if q != "mp3" and not raw_fn.lower().endswith(".mp4"):
+                    mp4_fn = os.path.splitext(raw_fn)[0] + ".mp4"
+                    mp4_p = os.path.join(jdir, mp4_fn)
+                    subprocess.run([find_bin("ffmpeg"), "-y", "-i", src_p, "-c", "copy", mp4_p], capture_output=True, env=ENV)
+                    if os.path.isfile(mp4_p):
+                        raw_fn, src_p = mp4_fn, mp4_p
+                dst_p = os.path.join(MEDIA_DIR, raw_fn)
+                shutil.move(src_p, dst_p)
+                found_file = raw_fn
+                final_bytes = os.path.getsize(dst_p)
+            shutil.rmtree(jdir, ignore_errors=True)
 
         with LOCK:
             JOBS[job_id]["proc"] = None
             JOBS[job_id]["running"] = False
             JOBS[job_id]["ts"] = time.time()
             if rc == 0 and found_file:
-                JOBS[job_id].update(pct=100, speed="", eta="", file=found_file, error="", status="កំពុងរក្សាទុកចូលទូរស័ព្ទ...")
+                JOBS[job_id].update(
+                    pct=100,
+                    speed="",
+                    eta="",
+                    file=found_file,
+                    bytes=final_bytes,
+                    kind="audio" if found_file.lower().endswith(".mp3") else "video",
+                    error="",
+                    status="ដោនរួចរាល់!",
+                )
             else:
                 if "Sign in to confirm" in last_err:
-                    friendly = "YouTube ទាមទារ Cookies លើ Cloud IP នេះ។ សូមចុចប៊ូតុង «🔑 Cookies» នៅជ្រុងលើស្តាំដើម្បីដាក់ Cookies ម្តង គឺដោន YouTube & Bilibili បានរហូត!"
-                    JOBS[job_id].update(status="ត្រូវការ Cookies សម្រាប់ YouTube", error=friendly)
+                    friendly = "YouTube ទាមទារ Cookies ថ្មី។ សូមចុចប៊ូតុង «🔑 Cookies» នៅជ្រុងលើស្តាំដើម្បីដាក់ Cookies!"
+                    JOBS[job_id].update(status="ត្រូវការ Cookies", error=friendly)
+                elif "File is larger than max-filesize" in last_err:
+                    JOBS[job_id].update(status="វីដេអូធំពេក", error="វីដេអូនេះធំជាង 450MB សូមប្តូរគុណភាពទៅ 360p ឬ MP3 សុទ្ធ!")
                 else:
                     JOBS[job_id].update(status="មានបញ្ហា", error=last_err or "មិនអាចទាញយកលីងនេះបានទេ")
     except Exception as e:
+        shutil.rmtree(jdir, ignore_errors=True)
         with LOCK:
             JOBS[job_id].update(running=False, proc=None, status="មានបញ្ហា", error=str(e))
 
@@ -288,7 +391,7 @@ MANIFEST = json.dumps({
     "icons": [{"src": "/icon.png", "sizes": "256x256", "type": "image/png"}],
 })
 
-SW_JS = """const CACHE = 'mediahub-shell-v3';
+SW_JS = """const CACHE = 'mediahub-shell-v4';
 const ASSETS = ['/', '/manifest.json', '/icon.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
@@ -353,7 +456,6 @@ button,.btn-a{border:none;border-radius:10px;padding:9px 12px;font-weight:600;cu
 .ftitle{font-size:12.5px;font-weight:600;color:#eef2f7;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.3}
 .fchan{font-size:10.5px;color:#8e98ad;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fdl{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#fb7299,#23ade5);color:#fff;font-size:15px;display:flex;align-items:center;justify-content:center;flex-shrink:0;padding:0;box-shadow:0 4px 12px rgba(251,114,153,.35)}
-.fab{position:fixed;right:18px;bottom:calc(78px + env(safe-area-inset-bottom));width:52px;height:52px;border-radius:50%;background:linear-gradient(135deg,#fb7299,#23ade5);color:#fff;font-size:21px;display:flex;align-items:center;justify-content:center;box-shadow:0 10px 24px rgba(35,173,229,.45);z-index:15}
 .prog{margin-bottom:12px;background:rgba(0,0,0,.32);border-radius:12px;padding:11px;border:1px solid rgba(35,173,229,.3);display:none}
 .bar-bg{height:7px;background:#0e1017;border-radius:99px;overflow:hidden;margin:7px 0}
 .bar{height:100%;width:0%;background:linear-gradient(90deg,#fb7299,#23ade5);transition:width .25s}
@@ -365,7 +467,7 @@ button,.btn-a{border:none;border-radius:10px;padding:9px 12px;font-weight:600;cu
 .iname{font-size:12px;font-weight:600;color:#eef2f7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:0}
 .isize{font-size:10px;color:#8e98ad;margin-top:1px}
 .acts{display:flex;align-items:center;gap:4px;flex-shrink:0}
-.acts button{padding:5px 7px;font-size:11px;border-radius:7px;min-width:26px;line-height:1}
+.acts button,.acts a{padding:5px 7px;font-size:11px;border-radius:7px;min-width:26px;line-height:1}
 .b-play{background:#23ade5;color:#fff}
 .b-mp3{background:#fb7299;color:#fff}
 .b-save{background:rgba(255,255,255,.12);color:#fff}
@@ -394,12 +496,9 @@ input[type=range]{width:100%;accent-color:#23ade5}
 
 <div id="ckModal" class="modal-bg">
   <div class="modal">
-    <div class="iname" style="font-size:15px;margin-bottom:6px">🔑 ដាក់ Cookies សម្រាប់ YouTube & Bilibili HD</div>
+    <div class="iname" style="font-size:15px;margin-bottom:6px">🔑 Cookies (ដាក់តែម្តងទុកចោលរហូត)</div>
     <div class="sub" style="line-height:1.5;margin-bottom:10px">
-      ដោយសារ Cloud Server ហ្វ្រី ប្រើ IP រួម ទើប YouTube ទាមទារ Cookies ដើម្បីបញ្ជាក់ថាមិនមែន Bot៖<br>
-      ១. លើកុំព្យូទ័រ បើក Chrome <b>Incognito (ផ្ទាំងខ្មៅ)</b> Login គណនី YouTube សាគួរមួយ និង Bilibili។<br>
-      ២. ដាក់ Extension <b>Get cookies.txt LOCALLY</b> ចូល <code>youtube.com/robots.txt</code> ចុច Export Copy អត្ថបទទាំងអស់ រួច<b>បិទផ្ទាំងខ្មៅភ្លាម</b> (កុំចុច Logout)។<br>
-      ៣. Paste អត្ថបទ Cookies ចូលប្រអប់ខាងក្រោម (រក្សាទុកសម្ងាត់តែក្នុង iPhone របស់បងប៉ុណ្ណោះ)៖
+      ប្រអប់នេះសម្រាប់តែកូដ Cookies ពីកុំព្យូទ័រប៉ុណ្ណោះ (<b>មិនមែនកន្លែងដាក់លីងវីដេអូទេ</b>)៖
     </div>
     <textarea id="ckText" rows="6" placeholder="# Netscape HTTP Cookie File..."></textarea>
     <div class="row" style="margin-top:10px;margin-bottom:0">
@@ -414,7 +513,7 @@ input[type=range]{width:100%;accent-color:#23ade5}
   <div class="hdr">
     <div class="hdr-l">
       <img class="logo" src="/icon.png" alt="logo">
-      <div><h1>Media Hub</h1><div class="sub">រក្សាទុកផ្ទាល់ក្នុង iPhone</div></div>
+      <div><h1>Media Hub</h1><div class="sub">រក្សាទុកផ្ទាល់ក្នុង iPhone & Cloud</div></div>
     </div>
     <div class="hdr-r">
       <button id="ckBtn" class="badge" onclick="openCk()">🔑 Cookies</button>
@@ -431,25 +530,26 @@ input[type=range]{width:100%;accent-color:#23ade5}
       <button class="pill" onclick="setPlat('facebook',this)">Facebook</button>
     </div>
     <div class="row">
-      <input id="qInput" type="text" placeholder="ស្វែងរកវីដេអូ ឬ Paste លីងទីនេះ..." onkeydown="if(event.key==='Enter')handleGo()">
-      <button class="btn-main" onclick="handleGo()">ស្វែងរក/ដោន</button>
+      <input id="qInput" type="text" placeholder="វាយឈ្មោះវីដេអូ ឬ Paste លីងទីនេះ..." onkeydown="if(event.key==='Enter')handleGo()">
+      <button class="btn-ghost" onclick="pasteBox()">Paste</button>
     </div>
     <div class="row">
-      <select id="qSel" style="max-width:135px">
-        <option value="720" selected>720p (លឿន)</option>
-        <option value="1080">1080p HD</option>
-        <option value="best">Best</option>
+      <select id="qSel" style="max-width:165px">
+        <option value="360">360p (វីដេអូវែង/លឿន)</option>
+        <option value="480" selected>480p (សន្សំទំហំ)</option>
+        <option value="720">720p HD</option>
+        <option value="1080">1080p Full HD</option>
+        <option value="mp3">🎵 ទាញជា MP3 ផ្ទាល់</option>
       </select>
-      <button class="btn-ghost" style="flex:1" onclick="pasteAndDl()">📋 Paste លីង & ដោនភ្លាម</button>
+      <button class="btn-main" style="flex:1" onclick="handleGo()">⬇ ទាញយក / ស្វែងរក</button>
     </div>
     <div id="prevBox" class="player-box">
       <div class="iname" id="prevTitle" style="margin-bottom:6px"></div>
       <div id="prevFrame"></div>
     </div>
     <div id="feedBox">
-      <div class="sub" style="text-align:center;padding:18px 8px">វាយឈ្មោះវីដេអូដើម្បីស្វែងរក និងមើលក្នុងអែបផ្ទាល់ ឬចុចប៊ូតុង ⬇️ ខាងស្តាំក្រោមដើម្បីដោនពីលីងដែលបាន Copy</div>
+      <div class="sub" style="text-align:center;padding:18px 8px">Paste លីងវីដេអូក្នុងប្រអប់ខាងលើ រួចចុច «⬇ ទាញយក / ស្វែងរក» ពេលដោនចប់វានឹងលោតចូលផ្ទាំង «កន្លែងដោនរួច» ដោយស្វ័យប្រវត្តិ</div>
     </div>
-    <button class="fab" title="Paste & Download" onclick="pasteAndDl()">⬇</button>
   </div>
 
   <!-- TAB 2: VIDEOS -->
@@ -462,7 +562,8 @@ input[type=range]{width:100%;accent-color:#23ade5}
     </div>
     <div class="row" style="margin-bottom:8px">
       <input id="upVid" type="file" accept="video/*" style="display:none" onchange="importLocalFile(this,'video')">
-      <button class="btn-ghost" style="width:100%" onclick="document.getElementById('upVid').click()">+ បញ្ចូលវីដេអូពីទូរស័ព្ទ (Photos / Files)</button>
+      <button class="btn-ghost" style="flex:1" onclick="document.getElementById('upVid').click()">+ បញ្ចូលពីទូរស័ព្ទ</button>
+      <button class="btn-ghost" onclick="renderLibrary()">↻ ធ្វើបច្ចុប្បន្នភាព</button>
     </div>
     <div id="vbox" class="player-box">
       <div class="iname" id="vtitle" style="margin-bottom:6px"></div>
@@ -475,7 +576,8 @@ input[type=range]{width:100%;accent-color:#23ade5}
   <div id="p-mp3" class="page card">
     <div class="row" style="margin-bottom:8px">
       <input id="upAud1" type="file" accept="audio/*,.mp3,.m4a,.wav" style="display:none" onchange="importLocalFile(this,'audio')">
-      <button class="btn-ghost" style="width:100%" onclick="document.getElementById('upAud1').click()">+ បញ្ចូលបទភ្លេងពីទូរស័ព្ទ</button>
+      <button class="btn-ghost" style="flex:1" onclick="document.getElementById('upAud1').click()">+ បញ្ចូលបទពីទូរស័ព្ទ</button>
+      <button class="btn-ghost" onclick="renderLibrary()">↻</button>
     </div>
     <div id="abox" class="player-box">
       <div class="iname" id="atitle" style="margin-bottom:6px"></div>
@@ -486,7 +588,7 @@ input[type=range]{width:100%;accent-color:#23ade5}
 
   <!-- TAB 4: MIXER -->
   <div id="p-mix" class="page card">
-    <div class="iname" style="margin-bottom:7px">កន្លែងសារ៉េសំឡេង & Export (ដើរទោះអត់អ៊ីនធឺណិត)</div>
+    <div class="iname" style="margin-bottom:7px">កន្លែងសារ៉េសំឡេង & Export</div>
     <div class="row">
       <select id="mixTrack" onchange="selectMixTrack(this.value)">
         <option value="">— ជ្រើសរើសបទដើម្បីសារ៉េ —</option>
@@ -499,7 +601,7 @@ input[type=range]{width:100%;accent-color:#23ade5}
     </div>
     <div id="mbox" class="player-box">
       <div class="iname" id="mtitle" style="margin-bottom:6px"></div>
-      <audio id="mplayer" controls playsinline></audio>
+      <audio id="mplayer" controls playsinline crossorigin="anonymous"></audio>
     </div>
     <div class="presets">
       <button onclick="applyPreset(0,0,0,1,1)">ធម្មតា</button>
@@ -551,7 +653,7 @@ input[type=range]{width:100%;accent-color:#23ade5}
 <script>
 if('serviceWorker' in navigator){ navigator.serviceWorker.register('/sw.js').catch(()=>{}); }
 
-let curPlat='youtube', activeJob=null, activeUrlObj=null;
+let curPlat='youtube', activeJob=null, activeUrlObj=null, unifiedItems=[];
 let audioCtx=null, bassF=null, midF=null, trebleF=null, gainN=null, srcAttached=false;
 
 function updateCkBadge(){
@@ -566,8 +668,13 @@ function openCk(){
 }
 function closeCk(){ document.getElementById('ckModal').style.display='none'; }
 function saveCookies(){
-  localStorage.setItem('mh_cookies',document.getElementById('ckText').value.trim());
-  updateCkBadge(); closeCk(); showToast('បានរក្សាទុក Cookies ក្នុង iPhone!');
+  const val=document.getElementById('ckText').value.trim();
+  if(val && /^https?:\/\//i.test(val) && !val.includes('\t')){
+    alert('នេះជាលីងវីដេអូ មិនមែនកូដ Cookies ទេ! សូមដាក់លីងវីដេអូនៅប្រអប់អេក្រង់ដើមវិញ។');
+    return;
+  }
+  localStorage.setItem('mh_cookies',val);
+  updateCkBadge(); closeCk(); showToast('បានរក្សាទុក Cookies!');
 }
 function clearCookies(){
   localStorage.removeItem('mh_cookies'); document.getElementById('ckText').value='';
@@ -578,16 +685,16 @@ updateCkBadge();
 function showToast(msg){
   const t=document.getElementById('toast');
   t.textContent=msg; t.style.display='block';
-  clearTimeout(window._tt); window._tt=setTimeout(()=>t.style.display='none',2800);
+  clearTimeout(window._tt); window._tt=setTimeout(()=>t.style.display='none',3000);
 }
 
-/* ---- IndexedDB Local iPhone Storage ---- */
+/* ---- iOS-Safe IndexedDB (ArrayBuffer instead of network Blob) ---- */
 function openDB(){
   return new Promise((res,rej)=>{
-    const req=indexedDB.open('MediaHubPhoneDB',1);
+    const req=indexedDB.open('MediaHubPhoneDB_v2',1);
     req.onupgradeneeded=e=>{
       const db=e.target.result;
-      if(!db.objectStoreNames.contains('media')) db.createObjectStore('media',{keyPath:'id'});
+      if(!db.objectStoreNames.contains('media')) db.createObjectStore('media',{keyPath:'name'});
     };
     req.onsuccess=e=>res(e.target.result);
     req.onerror=e=>rej(e.target.error);
@@ -603,29 +710,45 @@ async function dbPut(item){
   });
 }
 async function dbAll(){
-  const db=await openDB();
-  return new Promise((res,rej)=>{
-    const tx=db.transaction('media','readonly');
-    const req=tx.objectStore('media').getAll();
-    req.onsuccess=()=>res((req.result||[]).sort((a,b)=>b.created-a.created));
-    req.onerror=e=>rej(e.target.error);
-  });
+  try{
+    const db=await openDB();
+    return await new Promise((res,rej)=>{
+      const req=db.transaction('media','readonly').objectStore('media').getAll();
+      req.onsuccess=()=>res((req.result||[]).sort((a,b)=>b.created-a.created));
+      req.onerror=e=>rej(e.target.error);
+    });
+  }catch{ return []; }
 }
-async function dbGet(id){
-  const db=await openDB();
-  return new Promise((res,rej)=>{
-    const req=db.transaction('media','readonly').objectStore('media').get(id);
-    req.onsuccess=()=>res(req.result);
-    req.onerror=e=>rej(e.target.error);
-  });
+async function dbGet(name){
+  try{
+    const db=await openDB();
+    return await new Promise((res,rej)=>{
+      const req=db.transaction('media','readonly').objectStore('media').get(name);
+      req.onsuccess=()=>res(req.result);
+      req.onerror=e=>rej(e.target.error);
+    });
+  }catch{ return null; }
 }
-async function dbDel(id){
-  const db=await openDB();
-  return new Promise((res,rej)=>{
-    const tx=db.transaction('media','readwrite');
-    tx.objectStore('media').delete(id);
-    tx.oncomplete=()=>res();
-    tx.onerror=e=>rej(e.target.error);
+async function dbDel(name){
+  try{
+    const db=await openDB();
+    await new Promise((res,rej)=>{
+      const tx=db.transaction('media','readwrite');
+      tx.objectStore('media').delete(name);
+      tx.oncomplete=()=>res();
+      tx.onerror=e=>rej(e.target.error);
+    });
+  }catch{}
+}
+
+async function saveBufferToPhone(name, kind, type, arrayBuf){
+  await dbPut({
+    name,
+    kind,
+    type,
+    size: (arrayBuf.byteLength / (1024 * 1024)).toFixed(1),
+    buffer: arrayBuf,
+    created: Date.now()
   });
 }
 
@@ -654,18 +777,29 @@ function setPlat(p,btn){
   if(p==='tiktok'||p==='facebook'){
     const link=p==='tiktok'?'https://www.tiktok.com':'https://m.facebook.com';
     box.innerHTML=`<div style="text-align:center;padding:16px 8px">
-      <div class="sub" style="margin-bottom:10px">បើកមើលវីដេអូក្នុង ${p.toUpperCase()} រួចចុច Copy Link ហើយត្រឡប់មកចុចប៊ូតុង ⬇️ ដើម្បីដោនយកភ្លាម</div>
+      <div class="sub" style="margin-bottom:10px">បើកមើលវីដេអូក្នុង ${p.toUpperCase()} រួច Copy Link ហើយត្រឡប់មកចុច Paste ក្នុងប្រអប់ខាងលើដើម្បីដោន</div>
       <a class="btn-a btn-main" href="${link}" target="_blank" style="display:inline-block;padding:10px 18px">បើក ${p.toUpperCase()}</a>
     </div>`;
-  } else {
-    const q=document.getElementById('qInput').value.trim();
-    if(q && !q.startsWith('http')) doSearch(q);
   }
+}
+
+async function pasteBox(){
+  try{
+    const t=await navigator.clipboard.readText();
+    if(t){ document.getElementById('qInput').value=t.trim(); return; }
+  }catch{}
+  const el=document.getElementById('qInput'); el.focus();
+  showToast('សូមចុចសង្កត់ក្នុងប្រអប់ រួចរើស Paste');
 }
 
 async function handleGo(){
   const v=document.getElementById('qInput').value.trim();
-  if(!v){ showToast('សូមវាយឈ្មោះវីដេអូ ឬ Paste លីង'); return; }
+  if(!v){ showToast('សូមវាយឈ្មោះវីដេអូ ឬ Paste លីងសិន'); return; }
+  if(v.includes('# Netscape HTTP Cookie') || v.includes('cookie_spec.html')){
+    alert('នេះជាអត្ថបទ Cookies មិនមែនលីងវីដេអូទេ! សូម Copy លីងវីដេអូពី YouTube ឬ Bilibili មកដាក់វិញ។');
+    document.getElementById('qInput').value='';
+    return;
+  }
   if(/https?:\/\//i.test(v)) startDownload(v);
   else doSearch(v);
 }
@@ -692,12 +826,12 @@ async function doSearch(q){
       const ti=document.createElement('div'); ti.className='ftitle'; ti.textContent=it.title;
       const ch=document.createElement('div'); ch.className='fchan'; ch.textContent=it.channel;
       m.append(ti,ch);
-      const dl=document.createElement('button'); dl.className='fdl'; dl.textContent='⬇'; dl.title='Download';
+      const dl=document.createElement('button'); dl.className='fdl'; dl.textContent='⬇';
       dl.onclick=(e)=>{ e.stopPropagation(); startDownload(it.url); };
       c.append(tw,m,dl); box.appendChild(c);
     }
   }catch{
-    box.innerHTML='<div class="sub" style="text-align:center;padding:18px">Server កំពុងភ្ញាក់ សូមចុចម្តងទៀតក្រោយ ១០ វិនាទី</div>';
+    box.innerHTML='<div class="sub" style="text-align:center;padding:18px">Server កំពុងភ្ញាក់ សូមចុចម្តងទៀតក្រោយ ១៥ វិនាទី</div>';
   }
 }
 
@@ -713,33 +847,22 @@ function previewItem(it){
   }
 }
 
-async function pasteAndDl(){
-  try{
-    const t=await navigator.clipboard.readText();
-    if(t && /https?:\/\//i.test(t)){
-      document.getElementById('qInput').value=t;
-      startDownload(t);
-      return;
-    }
-  }catch{}
-  const m=prompt('Paste លីងវីដេអូ (Bilibili / YouTube / TikTok / Facebook)៖');
-  if(m && /https?:\/\//i.test(m)){
-    document.getElementById('qInput').value=m;
-    startDownload(m);
-  }
-}
-
 async function startDownload(url){
-  showToast('ចាប់ផ្តើមទាញយក... មើលក្នុងផ្ទាំង «កន្លែងដោនរួច»');
+  const qVal=document.getElementById('qSel').value;
+  goTab(qVal==='mp3'?'mp3':'vid', document.getElementById(qVal==='mp3'?'nb-mp3':'nb-vid'));
+  if(qVal==='mp3') goTab('vid', document.getElementById('nb-vid'));
   document.getElementById('dlDot').style.display='block';
   document.getElementById('dlProg').style.display='block';
+  document.getElementById('st').textContent='កំពុងភ្ជាប់ទៅ Server...';
+  document.getElementById('pc').textContent='0%';
+  document.getElementById('bar').style.width='0%';
   document.getElementById('dlErr').textContent='';
   try{
-    const r=await fetch('/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,q:document.getElementById('qSel').value,cookies:localStorage.getItem('mh_cookies')||''})});
+    const r=await fetch('/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,q:qVal,cookies:localStorage.getItem('mh_cookies')||''})});
     const d=await r.json();
     if(d.job){ activeJob=d.job; pollJob(); }
   }catch{
-    showToast('មិនអាចភ្ជាប់ Server បានទេ');
+    document.getElementById('dlErr').textContent='មិនអាចភ្ជាប់ Server បានទេ សូមសាកម្តងទៀត';
   }
 }
 
@@ -754,56 +877,85 @@ async function pollJob(){
     document.getElementById('sp').textContent=d.speed||'—';
     document.getElementById('et').textContent=d.eta?('នៅសល់ '+d.eta):'—';
     document.getElementById('dlErr').textContent=d.error||'';
-    if(d.running){ setTimeout(pollJob,700); return; }
+    if(d.running){ setTimeout(pollJob,750); return; }
+
+    document.getElementById('dlDot').style.display='none';
+    const finishedJob=activeJob;
+    activeJob=null;
+
     if(d.file){
-      document.getElementById('st').textContent='កំពុងរក្សាទុកចូល iPhone...';
-      const fr=await fetch('/job_file/'+encodeURIComponent(activeJob));
-      const blob=await fr.blob();
-      await dbPut({
-        id:'v_'+Date.now(),
-        name:d.file,
-        kind:'video',
-        size:(blob.size/(1024*1024)).toFixed(1),
-        type:'video/mp4',
-        blob,
-        created:Date.now()
-      });
-      fetch('/cleanup_job',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({job:activeJob})}).catch(()=>{});
+      // Show file immediately from server list first!
+      await renderLibrary();
+      // Auto-cache into iPhone offline storage if <= 80MB using iOS-safe ArrayBuffer
+      if((d.bytes||0) > 0 && (d.bytes||0) <= 80 * 1024 * 1024){
+        try{
+          document.getElementById('st').textContent='កំពុងរក្សាទុកចូលអង្គចងចាំ iPhone...';
+          const fr=await fetch('/stream/'+encodeURIComponent(d.file));
+          if(fr.ok){
+            const ab=await fr.arrayBuffer();
+            const isMp3=d.file.toLowerCase().endsWith('.mp3');
+            await saveBufferToPhone(d.file, isMp3?'audio':'video', isMp3?'audio/mpeg':'video/mp4', ab);
+          }
+        }catch{}
+      }
       document.getElementById('dlProg').style.display='none';
-      document.getElementById('dlDot').style.display='none';
-      activeJob=null;
-      showToast('ដោនរួចរាល់! រក្សាទុកក្នុងផ្ទាំង «កន្លែងដោនរួច»');
-      renderLibrary();
+      if(d.file.toLowerCase().endsWith('.mp3')){
+        goTab('mp3', document.getElementById('nb-mp3'));
+      } else {
+        await renderLibrary();
+      }
+      showToast('ដោនរួចរាល់៖ '+d.file);
     } else {
-      document.getElementById('dlDot').style.display='none';
-      activeJob=null;
+      await renderLibrary();
     }
   }catch{ setTimeout(pollJob,1500); }
 }
 
 async function importLocalFile(inp,kind,toMix=false){
   const f=inp.files[0]; if(!f) return;
-  const id=(kind==='video'?'v_':'a_')+Date.now();
-  await dbPut({id,name:f.name,kind,size:(f.size/(1024*1024)).toFixed(1),type:f.type||(kind==='video'?'video/mp4':'audio/mpeg'),blob:f,created:Date.now()});
+  const ab=await f.arrayBuffer();
+  await saveBufferToPhone(f.name, kind, f.type||(kind==='video'?'video/mp4':'audio/mpeg'), ab);
   inp.value='';
   await renderLibrary();
   showToast('បានបញ្ចូល '+f.name);
-  if(toMix){ document.getElementById('mixTrack').value=id; selectMixTrack(id); }
+  if(toMix){ document.getElementById('mixTrack').value=f.name; selectMixTrack(f.name); }
 }
 
-async function playLocal(id){
-  const it=await dbGet(id); if(!it) return;
-  if(activeUrlObj) URL.revokeObjectURL(activeUrlObj);
-  activeUrlObj=URL.createObjectURL(it.blob);
-  if(it.kind==='video'){
+async function getPlayableUrl(name){
+  const loc=await dbGet(name);
+  if(loc && loc.buffer){
+    if(activeUrlObj) URL.revokeObjectURL(activeUrlObj);
+    activeUrlObj=URL.createObjectURL(new Blob([loc.buffer],{type:loc.type}));
+    return activeUrlObj;
+  }
+  return '/stream/'+encodeURIComponent(name);
+}
+
+async function getItemBlob(name){
+  const loc=await dbGet(name);
+  if(loc && loc.buffer) return new Blob([loc.buffer],{type:loc.type});
+  const r=await fetch('/stream/'+encodeURIComponent(name));
+  if(!r.ok) throw new Error('រកមិនឃើញហ្វាល');
+  const ab=await r.arrayBuffer();
+  const isAud=/\.(mp3|m4a|wav)$/i.test(name);
+  const type=isAud?'audio/mpeg':'video/mp4';
+  if(ab.byteLength <= 80*1024*1024){
+    try{ await saveBufferToPhone(name,isAud?'audio':'video',type,ab); }catch{}
+  }
+  return new Blob([ab],{type});
+}
+
+async function playItem(name,isVid){
+  const u=await getPlayableUrl(name);
+  if(isVid){
     document.getElementById('vbox').style.display='block';
-    document.getElementById('vtitle').textContent=it.name;
-    const v=document.getElementById('vplayer'); v.src=activeUrlObj; v.play();
+    document.getElementById('vtitle').textContent=name;
+    const v=document.getElementById('vplayer'); v.src=u; v.play();
   } else {
     document.getElementById('abox').style.display='block';
-    document.getElementById('atitle').textContent=it.name;
-    const a=document.getElementById('aplayer'); a.src=activeUrlObj; a.play();
-    if('mediaSession' in navigator) navigator.mediaSession.metadata=new MediaMetadata({title:it.name,artist:'Media Hub'});
+    document.getElementById('atitle').textContent=name;
+    const a=document.getElementById('aplayer'); a.src=u; a.play();
+    if('mediaSession' in navigator) navigator.mediaSession.metadata=new MediaMetadata({title:name,artist:'Media Hub'});
   }
 }
 
@@ -815,7 +967,6 @@ function audioBufferToWav(buffer){
   wStr(0,'RIFF'); dv.setUint32(4,36+dataSize,true); wStr(8,'WAVE'); wStr(12,'fmt ');
   dv.setUint32(16,16,true); dv.setUint16(20,1,true); dv.setUint16(22,numCh,true);
   dv.setUint32(24,sr,true); dv.setUint32(28,sr*blockAlign,true);
-  dv.set16?0:0;
   dv.setUint16(32,blockAlign,true); dv.setUint16(34,16,true); wStr(36,'data'); dv.setUint32(40,dataSize,true);
   const chans=[]; for(let c=0;c<numCh;c++) chans.push(buffer.getChannelData(c));
   let off=44;
@@ -825,80 +976,126 @@ function audioBufferToWav(buffer){
       dv.setInt16(off,s<0?s*0x8000:s*0x7FFF,true); off+=2;
     }
   }
-  return new Blob([ab],{type:'audio/wav'});
+  return ab;
 }
 
-async function convertToMp3(id){
-  const it=await dbGet(id); if(!it) return;
+async function convertToMp3(name){
   showToast('កំពុងបំប្លែងជា MP3...');
-  const stem=it.name.replace(/\.[^.]+$/,'');
+  const stem=name.replace(/\.[^.]+$/,'');
+  // Fast path: convert directly on server if present there!
   try{
-    const r=await fetch('/api/to_mp3',{method:'POST',headers:{'X-Filename':encodeURIComponent(it.name)},body:it.blob});
-    if(!r.ok) throw new Error('offline');
-    const mp3Blob=await r.blob();
-    await dbPut({id:'a_'+Date.now(),name:stem+'.mp3',kind:'audio',size:(mp3Blob.size/(1024*1024)).toFixed(1),type:'audio/mpeg',blob:mp3Blob,created:Date.now()});
-    showToast('បំប្លែង MP3 រួចរាល់! មើលក្នុងផ្ទាំង MP3');
-    renderLibrary();
-    return;
-  }catch{
-    try{
-      const AC=window.AudioContext||window.webkitAudioContext;
-      const ctx=new AC();
-      const buf=await ctx.decodeAudioData(await it.blob.arrayBuffer());
-      const wav=audioBufferToWav(buf);
-      await dbPut({id:'a_'+Date.now(),name:stem+'.wav',kind:'audio',size:(wav.size/(1024*1024)).toFixed(1),type:'audio/wav',blob:wav,created:Date.now()});
-      showToast('បំប្លែងសំឡេង Offline រួចរាល់!');
-      renderLibrary();
-    }catch{ alert('មិនអាចបំប្លែងហ្វាលនេះបានទេ'); }
+    const sr=await fetch('/to_mp3_server',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});
+    if(sr.ok){
+      const d=await sr.json();
+      if(d.ok && d.file){
+        try{
+          const mr=await fetch('/stream/'+encodeURIComponent(d.file));
+          if(mr.ok) await saveBufferToPhone(d.file,'audio','audio/mpeg',await mr.arrayBuffer());
+        }catch{}
+        showToast('បំប្លែង MP3 រួចរាល់!');
+        goTab('mp3', document.getElementById('nb-mp3'));
+        return;
+      }
+    }
+  }catch{}
+  // Fallback: upload local buffer or decode locally
+  try{
+    const blob=await getItemBlob(name);
+    const r=await fetch('/api/to_mp3',{method:'POST',headers:{'X-Filename':encodeURIComponent(name)},body:blob});
+    if(r.ok){
+      const ab=await r.arrayBuffer();
+      await saveBufferToPhone(stem+'.mp3','audio','audio/mpeg',ab);
+      showToast('បំប្លែង MP3 រួចរាល់!');
+      goTab('mp3', document.getElementById('nb-mp3'));
+      return;
+    }
+  }catch{}
+  try{
+    const blob=await getItemBlob(name);
+    const AC=window.AudioContext||window.webkitAudioContext;
+    const ctx=new AC();
+    const buf=await ctx.decodeAudioData(await blob.arrayBuffer());
+    const wavAb=audioBufferToWav(buf);
+    await saveBufferToPhone(stem+'.wav','audio','audio/wav',wavAb);
+    showToast('បំប្លែងសំឡេង Offline រួចរាល់!');
+    goTab('mp3', document.getElementById('nb-mp3'));
+  }catch{ alert('មិនអាចបំប្លែងហ្វាលនេះបានទេ'); }
+}
+
+async function saveFileToDevice(name){
+  const loc=await dbGet(name);
+  if(loc && loc.buffer){
+    const u=URL.createObjectURL(new Blob([loc.buffer],{type:loc.type}));
+    const a=document.createElement('a'); a.href=u; a.download=name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(u),4000);
+  } else {
+    window.location.href='/download/'+encodeURIComponent(name);
   }
 }
 
-async function saveLocalFile(id){
-  const it=await dbGet(id); if(!it) return;
-  const u=URL.createObjectURL(it.blob);
-  const a=document.createElement('a'); a.href=u; a.download=it.name; document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(()=>URL.revokeObjectURL(u),4000);
+async function shareItem(name){
+  try{
+    showToast('កំពុងរៀបចំហ្វាលសម្រាប់ស៊ែរ...');
+    const blob=await getItemBlob(name);
+    const file=new File([blob],name,{type:blob.type});
+    if(navigator.canShare && navigator.canShare({files:[file]})){
+      await navigator.share({files:[file],title:name});
+      return;
+    }
+  }catch{}
+  saveFileToDevice(name);
 }
 
-async function shareLocalFile(id){
-  const it=await dbGet(id); if(!it) return;
-  const file=new File([it.blob],it.name,{type:it.type});
-  if(navigator.canShare && navigator.canShare({files:[file]})){
-    try{ await navigator.share({files:[file],title:it.name}); return; }catch{}
-  }
-  saveLocalFile(id);
+async function deleteItem(name){
+  if(!confirm('លុប '+name+' មែនទេ?')) return;
+  await dbDel(name);
+  fetch('/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})}).catch(()=>{});
+  setTimeout(renderLibrary,200);
 }
 
-async function deleteLocal(id){
-  const it=await dbGet(id); if(!it) return;
-  if(!confirm('លុប '+it.name+' មែនទេ?')) return;
-  await dbDel(id); renderLibrary();
-}
-
-function openInMixer(id){
+function openInMixer(name){
   goTab('mix',document.getElementById('nb-mix'));
   setTimeout(async()=>{
     await renderLibrary();
-    document.getElementById('mixTrack').value=id;
-    await selectMixTrack(id);
+    document.getElementById('mixTrack').value=name;
+    await selectMixTrack(name);
     playSelectedMix();
   },120);
 }
 
 async function renderLibrary(){
-  const all=await dbAll();
-  const vids=all.filter(x=>x.kind==='video');
-  const auds=all.filter(x=>x.kind==='audio');
+  const localList=await dbAll();
+  let srvVids=[], srvAuds=[];
+  try{
+    const r=await fetch('/files');
+    if(r.ok){ const d=await r.json(); srvVids=d.videos||[]; srvAuds=d.audios||[]; }
+  }catch{}
+
+  const mapV=new Map(), mapA=new Map();
+  for(const x of localList){
+    if(x.kind==='video') mapV.set(x.name,{name:x.name,size:x.size,local:true});
+    else mapA.set(x.name,{name:x.name,size:x.size,local:true});
+  }
+  for(const x of srvVids){
+    if(!mapV.has(x.name)) mapV.set(x.name,{name:x.name,size:x.size,local:false});
+  }
+  for(const x of srvAuds){
+    if(!mapA.has(x.name)) mapA.set(x.name,{name:x.name,size:x.size,local:false});
+  }
+
+  const vids=Array.from(mapV.values());
+  const auds=Array.from(mapA.values());
   drawCompact('vlist',vids,true);
   drawCompact('alist',auds,false);
+
   const sel=document.getElementById('mixTrack');
   const prev=sel.value;
   sel.innerHTML='<option value="">— ជ្រើសរើសបទដើម្បីសារ៉េ —</option>';
   for(const a of auds){
-    const o=document.createElement('option'); o.value=a.id; o.textContent=`${a.name} (${a.size} MB)`;
+    const o=document.createElement('option'); o.value=a.name; o.textContent=`${a.name} (${a.size} MB)`;
     sel.appendChild(o);
   }
-  if(prev && auds.some(x=>x.id===prev)) sel.value=prev;
+  if(prev && auds.some(x=>x.name===prev)) sel.value=prev;
 }
 
 function drawCompact(elId,items,isVid){
@@ -908,17 +1105,17 @@ function drawCompact(elId,items,isVid){
   for(const f of items){
     const d=document.createElement('div'); d.className='item';
     const ic=document.createElement('span'); ic.className='iico'; ic.textContent=isVid?'🎬':'🎵';
-    const info=document.createElement('div'); info.className='iinfo'; info.onclick=()=>playLocal(f.id);
+    const info=document.createElement('div'); info.className='iinfo'; info.onclick=()=>playItem(f.name,isVid);
     const n=document.createElement('div'); n.className='iname'; n.textContent=f.name;
-    const sz=document.createElement('div'); sz.className='isize'; sz.textContent=f.size+' MB';
+    const sz=document.createElement('div'); sz.className='isize'; sz.textContent=`${f.size} MB • ${f.local?'📱 ក្នុងទូរស័ព្ទ':'☁️ Cloud'}`;
     info.append(n,sz);
     const a=document.createElement('div'); a.className='acts';
-    const bp=document.createElement('button'); bp.className='b-play'; bp.textContent='▶'; bp.onclick=()=>playLocal(f.id);
+    const bp=document.createElement('button'); bp.className='b-play'; bp.textContent='▶'; bp.onclick=()=>playItem(f.name,isVid);
     const bm=document.createElement('button'); bm.className='b-mp3'; bm.textContent=isVid?'MP3':'🎚';
-    bm.onclick=()=>isVid?convertToMp3(f.id):openInMixer(f.id);
-    const bs=document.createElement('button'); bs.className='b-save'; bs.textContent='↓'; bs.onclick=()=>saveLocalFile(f.id);
-    const bsh=document.createElement('button'); bsh.className='b-save'; bsh.textContent='↗'; bsh.onclick=()=>shareLocalFile(f.id);
-    const bd=document.createElement('button'); bd.className='b-del'; bd.textContent='🗑'; bd.onclick=()=>deleteLocal(f.id);
+    bm.onclick=()=>isVid?convertToMp3(f.name):openInMixer(f.name);
+    const bs=document.createElement('button'); bs.className='b-save'; bs.textContent='↓'; bs.onclick=()=>saveFileToDevice(f.name);
+    const bsh=document.createElement('button'); bsh.className='b-save'; bsh.textContent='↗'; bsh.onclick=()=>shareItem(f.name);
+    const bd=document.createElement('button'); bd.className='b-del'; bd.textContent='🗑'; bd.onclick=()=>deleteItem(f.name);
     a.append(bp,bm,bs,bsh,bd); d.append(ic,info,a); box.appendChild(d);
   }
 }
@@ -963,30 +1160,33 @@ function applyPreset(b,m,t,g,s){
 }
 
 let mixObjUrl=null;
-async function selectMixTrack(id){
-  if(!id) return;
-  const it=await dbGet(id); if(!it) return;
-  if(mixObjUrl) URL.revokeObjectURL(mixObjUrl);
-  mixObjUrl=URL.createObjectURL(it.blob);
+async function selectMixTrack(name){
+  if(!name) return;
+  const loc=await dbGet(name);
+  if(mixObjUrl){ URL.revokeObjectURL(mixObjUrl); mixObjUrl=null; }
+  let srcUrl='/stream/'+encodeURIComponent(name);
+  if(loc && loc.buffer){
+    mixObjUrl=URL.createObjectURL(new Blob([loc.buffer],{type:loc.type}));
+    srcUrl=mixObjUrl;
+  }
   document.getElementById('mbox').style.display='block';
-  document.getElementById('mtitle').textContent=it.name;
-  document.getElementById('mplayer').src=mixObjUrl;
+  document.getElementById('mtitle').textContent=name;
+  document.getElementById('mplayer').src=srcUrl;
   document.getElementById('expRes').style.display='none';
 }
 
 async function playSelectedMix(){
-  const id=document.getElementById('mixTrack').value;
-  if(!id){ showToast('សូមជ្រើសរើសបទសិន'); return; }
+  const name=document.getElementById('mixTrack').value;
+  if(!name){ showToast('សូមជ្រើសរើសបទសិន'); return; }
   initMixAudio(); if(audioCtx && audioCtx.state==='suspended') audioCtx.resume();
   const m=document.getElementById('mplayer');
-  if(!m.src) await selectMixTrack(id);
+  if(!m.src) await selectMixTrack(name);
   m.play(); updateEQ();
 }
 
 async function exportMix(){
-  const id=document.getElementById('mixTrack').value;
-  if(!id){ showToast('សូមជ្រើសរើសបទដើម្បី Export សិន'); return; }
-  const it=await dbGet(id); if(!it) return;
+  const name=document.getElementById('mixTrack').value;
+  if(!name){ showToast('សូមជ្រើសរើសបទដើម្បី Export សិន'); return; }
   const btn=document.getElementById('expBtn');
   btn.disabled=true; btn.textContent='កំពុង Export...';
   const b=+document.getElementById('bass').value;
@@ -994,20 +1194,22 @@ async function exportMix(){
   const t=+document.getElementById('treble').value;
   const g=+document.getElementById('gain').value;
   const s=+document.getElementById('speed').value;
-  const stem=it.name.replace(/\.[^.]+$/,'');
-  let newId=null, outName='';
+  const stem=name.replace(/\.[^.]+$/,'');
+  let outName='';
   try{
+    const blob=await getItemBlob(name);
     const qs=`bass=${b}&mid=${m}&treble=${t}&gain=${g}&speed=${s}`;
-    const r=await fetch('/api/export_mix?'+qs,{method:'POST',headers:{'X-Filename':encodeURIComponent(it.name)},body:it.blob});
+    const r=await fetch('/api/export_mix?'+qs,{method:'POST',headers:{'X-Filename':encodeURIComponent(name)},body:blob});
     if(!r.ok) throw new Error('offline');
-    const mp3=await r.blob();
-    outName=`${stem}_mixed.mp3`; newId='a_'+Date.now();
-    await dbPut({id:newId,name:outName,kind:'audio',size:(mp3.size/(1024*1024)).toFixed(1),type:'audio/mpeg',blob:mp3,created:Date.now()});
+    const ab=await r.arrayBuffer();
+    outName=`${stem}_mixed_${Date.now()%1000}.mp3`;
+    await saveBufferToPhone(outName,'audio','audio/mpeg',ab);
   }catch{
     try{
+      const blob=await getItemBlob(name);
       const AC=window.AudioContext||window.webkitAudioContext;
       const tmp=new AC();
-      const decoded=await tmp.decodeAudioData(await it.blob.arrayBuffer());
+      const decoded=await tmp.decodeAudioData(await blob.arrayBuffer());
       const outLen=Math.max(1,Math.floor(decoded.length/s));
       const off=new OfflineAudioContext(decoded.numberOfChannels,outLen,decoded.sampleRate);
       const src=off.createBufferSource(); src.buffer=decoded; src.playbackRate.value=s;
@@ -1018,9 +1220,9 @@ async function exportMix(){
       src.connect(bf); bf.connect(mf); mf.connect(tf); tf.connect(gn); gn.connect(off.destination);
       src.start(0);
       const rendered=await off.startRendering();
-      const wav=audioBufferToWav(rendered);
-      outName=`${stem}_mixed.wav`; newId='a_'+Date.now();
-      await dbPut({id:newId,name:outName,kind:'audio',size:(wav.size/(1024*1024)).toFixed(1),type:'audio/wav',blob:wav,created:Date.now()});
+      const wavAb=audioBufferToWav(rendered);
+      outName=`${stem}_mixed_${Date.now()%1000}.wav`;
+      await saveBufferToPhone(outName,'audio','audio/wav',wavAb);
     }catch(e){
       btn.disabled=false; btn.textContent='Export យកចេញក្រៅ';
       alert('Export បរាជ័យ៖ '+e); return;
@@ -1030,8 +1232,8 @@ async function exportMix(){
   await renderLibrary();
   document.getElementById('expRes').style.display='block';
   document.getElementById('expName').textContent='រួចរាល់៖ '+outName;
-  document.getElementById('expShare').onclick=()=>shareLocalFile(newId);
-  document.getElementById('expDl').onclick=()=>saveLocalFile(newId);
+  document.getElementById('expShare').onclick=()=>shareItem(outName);
+  document.getElementById('expDl').onclick=()=>saveFileToDevice(outName);
   showToast('Export រួចរាល់!');
 }
 
@@ -1056,12 +1258,64 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _serve_media(self, raw_name, attach=False):
+        name, path = safe_media_path(raw_name)
+        if not path or not os.path.isfile(path):
+            self.send_error(404)
+            return
+        low = name.lower()
+        ctype = (
+            "audio/mpeg"
+            if low.endswith(".mp3")
+            else ("audio/mp4" if low.endswith(".m4a") else ("audio/wav" if low.endswith(".wav") else "video/mp4"))
+        )
+        size = os.path.getsize(path)
+        rng = self.headers.get("Range")
+        if rng and not attach:
+            m = re.match(r"bytes=(\d+)-(\d*)", rng)
+            if m:
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+                end = min(end, size - 1)
+                if start <= end:
+                    length = end - start + 1
+                    self.send_response(206)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    self.send_header("Content-Length", str(length))
+                    self.end_headers()
+                    with open(path, "rb") as f:
+                        f.seek(start)
+                        rem = length
+                        while rem > 0:
+                            chunk = f.read(min(65536, rem))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            rem -= len(chunk)
+                    return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(size))
+        if attach:
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(name)}")
+        self.end_headers()
+        with open(path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile)
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/ping":
             self._json({"ok": True})
+        elif path == "/files":
+            self._json({
+                "videos": [{"name": x["name"], "size": x["size"]} for x in list_server_media(".mp4")],
+                "audios": [{"name": x["name"], "size": x["size"]} for x in list_server_media((".mp3", ".m4a", ".wav"))],
+            })
         elif path == "/manifest.json":
             b = MANIFEST.encode()
             self.send_response(200)
@@ -1084,36 +1338,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
             self.wfile.write(b)
-        elif path == "/search":
-            plat = (qs.get("p") or ["youtube"])[0]
-            q = (qs.get("q") or [""])[0]
-            self._json({"items": search_videos(plat, q)})
         elif path == "/status":
             jid = (qs.get("job") or [""])[0]
             with LOCK:
                 j = JOBS.get(jid)
                 if not j:
-                    self._json({"running": False, "pct": 0, "status": "រួចរាល់"})
+                    self._json({
+                        "running": False,
+                        "pct": 0,
+                        "status": "Server បានចាប់ផ្តើមឡើងវិញ",
+                        "error": "វីដេអូមិញអាចធំពេកសម្រាប់ RAM ហ្វ្រី (512MB) សូមជ្រើស 360p ឬ 480p រួចសាកម្តងទៀត!",
+                    })
                 else:
                     self._json({k: v for k, v in j.items() if k not in ("proc", "dir")})
-        elif path.startswith("/job_file/"):
-            jid = os.path.basename(path[len("/job_file/"):])
-            with LOCK:
-                j = JOBS.get(jid)
-            if not j or not j.get("file"):
-                self.send_error(404)
-                return
-            fpath = os.path.join(j["dir"], j["file"])
-            if not os.path.isfile(fpath):
-                self.send_error(404)
-                return
-            size = os.path.getsize(fpath)
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Content-Length", str(size))
-            self.end_headers()
-            with open(fpath, "rb") as f:
-                shutil.copyfileobj(f, self.wfile)
+        elif path.startswith("/stream/"):
+            self._serve_media(path[len("/stream/"):], attach=False)
+        elif path.startswith("/download/"):
+            self._serve_media(path[len("/download/"):], attach=True)
         else:
             b = HTML.encode("utf-8")
             self.send_response(200)
@@ -1182,13 +1423,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
         if path == "/search":
-            plat = body.get("p", "youtube")
-            q = body.get("q", "")
-            ck = body.get("cookies", "")
-            self._json({"items": search_videos(plat, q, ck)})
+            self._json({"items": search_videos(body.get("p", "youtube"), body.get("q", ""), body.get("cookies", ""))})
         elif path == "/start":
             jid = uuid.uuid4().hex[:10]
-            jdir = os.path.join(TMP_ROOT, jid)
+            jdir = os.path.join(MEDIA_DIR, f"_job_{jid}")
             os.makedirs(jdir, exist_ok=True)
             with LOCK:
                 JOBS[jid] = {
@@ -1199,22 +1437,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "status": "កំពុងភ្ជាប់...",
                     "error": "",
                     "file": "",
+                    "bytes": 0,
                     "dir": jdir,
                     "proc": None,
                     "ts": time.time(),
                 }
             threading.Thread(
                 target=run_dl,
-                args=(jid, body.get("url", ""), body.get("q", "720"), body.get("cookies", "")),
+                args=(jid, body.get("url", ""), body.get("q", "480"), body.get("cookies", "")),
                 daemon=True,
             ).start()
             self._json({"ok": True, "job": jid})
-        elif path == "/cleanup_job":
-            jid = body.get("job", "")
-            with LOCK:
-                j = JOBS.pop(jid, None)
-            if j and os.path.isdir(j["dir"]):
-                shutil.rmtree(j["dir"], ignore_errors=True)
+        elif path == "/to_mp3_server":
+            name, src = safe_media_path(body.get("name", ""))
+            if not src or not os.path.isfile(src):
+                self._json({"ok": False, "error": "not_on_server"}, 404)
+                return
+            out_name = os.path.splitext(name)[0] + ".mp3"
+            out_path = os.path.join(MEDIA_DIR, out_name)
+            r = subprocess.run(
+                [find_bin("ffmpeg"), "-y", "-i", src, "-vn", "-ar", "44100", "-ac", "2", "-b:a", "192k", out_path],
+                capture_output=True,
+                env=ENV,
+            )
+            self._json({"ok": r.returncode == 0 and os.path.isfile(out_path), "file": out_name})
+        elif path == "/delete":
+            _, src = safe_media_path(body.get("name", ""))
+            if src and os.path.isfile(src):
+                try:
+                    os.remove(src)
+                except Exception:
+                    pass
             self._json({"ok": True})
         else:
             self.send_error(404)
@@ -1222,5 +1475,5 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     ensure_icon()
-    print(f"Media Hub v2 listening on 0.0.0.0:{PORT}", flush=True)
+    print(f"Media Hub v3 listening on 0.0.0.0:{PORT}", flush=True)
     ThreadedHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
